@@ -21,9 +21,9 @@ env:
 
 jobs:
   macos:
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve version
         id: v
@@ -79,7 +79,7 @@ jobs:
           cat build/appcast.xml
 
       - name: Publish macOS assets to the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.v.outputs.tag }}
           name: Musim ${{ steps.v.outputs.version }}
@@ -93,7 +93,7 @@ jobs:
       run:
         working-directory: windows
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve version
         id: v
@@ -107,9 +107,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: windows/src-tauri
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: windows/package-lock.json
 
@@ -157,7 +157,7 @@ jobs:
           Get-Content "dist-release/latest.json"
 
       - name: Publish Windows assets to the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.v.outputs.tag }}
           name: Musim ${{ steps.v.outputs.version }}

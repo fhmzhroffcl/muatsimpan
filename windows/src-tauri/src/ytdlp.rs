@@ -6,7 +6,10 @@ use crate::settings::AppSettings;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::process::Command;
+
+const YTDLP_ASSET: &str = "yt-dlp.exe";
 
 /// Resolved paths for the bundled command-line tools.
 #[derive(Clone)]
@@ -15,9 +18,20 @@ pub struct Engine {
     pub support_dir: PathBuf,
     /// Directory holding the bundled binaries (resource dir /binaries).
     pub binaries_dir: PathBuf,
+    /// Serialises engine downloads so overlapping triggers (daily check, a
+    /// self-heal from several failed downloads at once) share one download.
+    update_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Engine {
+    pub fn new(support_dir: PathBuf, binaries_dir: PathBuf) -> Self {
+        Engine {
+            support_dir,
+            binaries_dir,
+            update_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
     fn resolve(&self, name: &str) -> Option<String> {
         // The auto-updated copy in the support dir wins; the binary bundled in
         // the installer is the offline fallback.
@@ -65,10 +79,31 @@ impl Engine {
 
     /// Fallback install — download the official yt-dlp.exe into the support dir.
     pub async fn install_ytdlp(&self) -> Result<(), String> {
-        self.download_latest_ytdlp().await
+        self.download_shared().await
     }
 
     // MARK: - Engine auto-update
+
+    /// Drop the auto-updated copy when the yt-dlp bundled with the app is newer
+    /// (e.g. right after an app update while engine auto-update is off) — the
+    /// managed copy always wins in `binary_path`, so a stale one would shadow
+    /// the fresher bundled engine forever.
+    pub async fn prune_stale_managed(&self) {
+        let managed = self.support_dir.join(YTDLP_ASSET);
+        let bundled = self.binaries_dir.join(YTDLP_ASSET);
+        if !managed.exists() || !bundled.exists() {
+            return;
+        }
+        let (Some(m), Some(b)) = (
+            version_of(&managed.to_string_lossy()).await,
+            version_of(&bundled.to_string_lossy()).await,
+        ) else {
+            return;
+        };
+        if version_newer(&b, &m) {
+            let _ = std::fs::remove_file(&managed);
+        }
+    }
 
     /// Refresh yt-dlp.exe when the latest release tag has moved past the binary
     /// in use. Throttled to once per day via a marker file. Silent on any
@@ -80,7 +115,7 @@ impl Engine {
         if !force {
             if let Ok(age) = std::fs::metadata(&marker)
                 .and_then(|m| m.modified())
-                .and_then(|t| t.elapsed().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)))
+                .and_then(|t| t.elapsed().map_err(std::io::Error::other))
             {
                 if age.as_secs() < 86_400 {
                     return;
@@ -90,45 +125,128 @@ impl Engine {
         let Some(latest) = latest_tag().await else { return };
         std::fs::create_dir_all(&self.support_dir).ok();
         std::fs::write(&marker, latest.as_bytes()).ok();
-        if self.current_version().await.as_deref() == Some(latest.as_str()) {
-            return;
+        if let Some(current) = self.current_version().await {
+            // Same tag, or already ahead (e.g. a nightly build) — nothing to do.
+            if !version_newer(&latest, &current) {
+                return;
+            }
         }
-        let _ = self.download_latest_ytdlp().await;
+        let _ = self.download_shared().await;
     }
 
     /// Force an immediate refresh — used to self-heal a failed download.
     pub async fn refresh_ytdlp(&self) -> bool {
-        self.download_latest_ytdlp().await.is_ok()
+        self.download_shared().await.is_ok()
     }
 
     /// `yt-dlp --version` of whichever binary `binary_path` currently resolves.
     async fn current_version(&self) -> Option<String> {
-        let bin = self.binary_path()?;
-        let out = command(&bin).args(["--version"]).output().await.ok()?;
-        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!v.is_empty()).then_some(v)
+        version_of(&self.binary_path()?).await
     }
 
-    /// Download the latest yt-dlp.exe into the support dir (atomic replace).
+    /// One download at a time: when another refresh is already running, wait
+    /// for it and reuse its result instead of fetching the engine twice.
+    async fn download_shared(&self) -> Result<(), String> {
+        match self.update_lock.try_lock() {
+            Ok(_guard) => self.download_latest_ytdlp().await,
+            Err(_) => {
+                let _guard = self.update_lock.lock().await;
+                if self.binary_path().is_some() {
+                    Ok(())
+                } else {
+                    self.download_latest_ytdlp().await
+                }
+            }
+        }
+    }
+
+    /// Download the latest yt-dlp.exe into the support dir, verify it against
+    /// the release's published SHA-256 checksum, then swap it in.
     async fn download_latest_ytdlp(&self) -> Result<(), String> {
-        let url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-        let dest = self.support_dir.join("yt-dlp.exe");
+        let base = match latest_tag().await {
+            Some(tag) => format!("https://github.com/yt-dlp/yt-dlp/releases/download/{tag}"),
+            None => "https://github.com/yt-dlp/yt-dlp/releases/latest/download".to_string(),
+        };
+        let client = http_client();
+        let fetch = |url: String| {
+            let client = client.clone();
+            async move {
+                client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .error_for_status()
+                    .map_err(|_| "Simpanan alat media gagal (ralat HTTP)".to_string())?
+                    .bytes()
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        };
+        let sums = fetch(format!("{base}/SHA2-256SUMS")).await?;
+        let expected = expected_sha256(&String::from_utf8_lossy(&sums), YTDLP_ASSET)
+            .ok_or_else(|| "yt-dlp checksum missing".to_string())?;
+        let bytes = fetch(format!("{base}/{YTDLP_ASSET}")).await?;
+        if sha256_hex(&bytes) != expected {
+            return Err("yt-dlp checksum mismatch".to_string());
+        }
+
         std::fs::create_dir_all(&self.support_dir).map_err(|e| e.to_string())?;
-        let bytes = http_client()
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|_| "Simpanan alat media gagal (ralat HTTP)".to_string())?
-            .bytes()
-            .await
-            .map_err(|e| e.to_string())?;
+        let dest = self.support_dir.join(YTDLP_ASSET);
         let tmp = self.support_dir.join("yt-dlp.exe.download");
         std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        // Windows can't overwrite an .exe that is running (another download may
+        // be using it), but it can rename it — move the old copy aside first.
+        let old = self.support_dir.join("yt-dlp.exe.old");
+        let _ = std::fs::remove_file(&old);
+        if dest.exists() {
+            let _ = std::fs::rename(&dest, &old);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            // Put the previous engine back so downloads keep working.
+            if old.exists() && !dest.exists() {
+                let _ = std::fs::rename(&old, &dest);
+            }
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        let _ = std::fs::remove_file(&old);
         Ok(())
     }
+}
+
+/// `--version` output of a specific yt-dlp binary.
+async fn version_of(bin: &str) -> Option<String> {
+    let out = command(bin).args(["--version"]).output().await.ok()?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
+/// yt-dlp versions are dotted dates ("2026.12.12", nightlies add a 4th part):
+/// compare them numerically, part by part.
+fn version_newer(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.trim()
+            .split('.')
+            .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0))
+            .collect()
+    };
+    parse(a) > parse(b)
+}
+
+/// Find `<hash>  <name>` in a SHA2-256SUMS file.
+fn expected_sha256(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let mut parts = l.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*');
+        (file == name && hash.len() == 64).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// reqwest client with a User-Agent — the GitHub API rejects requests without one.
@@ -175,6 +293,7 @@ impl ProbedFormat {
     pub fn is_video(&self) -> bool {
         self.vcodec.as_deref().unwrap_or("none") != "none"
     }
+    #[allow(dead_code)]
     pub fn is_audio_only(&self) -> bool {
         !self.is_video() && self.acodec.as_deref().unwrap_or("none") != "none"
     }
@@ -204,11 +323,12 @@ pub fn height_label(h: i64) -> String {
     }
 }
 
-/// YouTube blocks the default `web` player client without a JS runtime, which
-/// breaks extraction. Mirroring VidBee, drop it so extraction stays reliable.
-pub fn youtube_safe_args(url: &str) -> Vec<String> {
+/// With the bundled Deno runtime yt-dlp's own default YouTube clients are the
+/// best choice, so leave them alone. Only when no JS runtime is available drop
+/// the `web` client, which YouTube blocks without one.
+pub fn youtube_safe_args(url: &str, engine: &Engine) -> Vec<String> {
     let u = url.to_lowercase();
-    if u.contains("youtube.com") || u.contains("youtu.be") {
+    if (u.contains("youtube.com") || u.contains("youtu.be")) && engine.deno_path().is_none() {
         vec![
             "--extractor-args".to_string(),
             "youtube:player_client=default,-web".to_string(),
@@ -220,7 +340,11 @@ pub fn youtube_safe_args(url: &str) -> Vec<String> {
 
 /// Turns raw yt-dlp stderr into a short, actionable message (bilingual).
 pub fn friendly_error(stderr: &str, malay: bool) -> String {
-    let lower = stderr.to_lowercase();
+    // Match on yt-dlp's ERROR lines when there are any: the full log also holds
+    // normal progress such as "[Cookies] Extracting cookies…", which would
+    // otherwise make every failure look like a login problem.
+    let errors: Vec<&str> = stderr.lines().filter(|l| l.contains("ERROR")).collect();
+    let lower = if errors.is_empty() { stderr.to_lowercase() } else { errors.join("\n").to_lowercase() };
     let has = |s: &str| lower.contains(s);
     if has("log in") || has("logged-in") || has("login required") || has("sign in") || has("private") || has("cookies") {
         return if malay {
@@ -299,7 +423,7 @@ pub fn build_download_args(
         "--progress-template".into(),
         "download:MUSIM|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s".into(),
     ];
-    args.extend(youtube_safe_args(input.url));
+    args.extend(youtube_safe_args(input.url, engine));
     args.extend(engine.js_runtime_args());
 
     match input.media_type {
@@ -392,7 +516,7 @@ pub fn info_args(url: &str, settings: &AppSettings, engine: &Engine) -> Vec<Stri
         "--no-warnings".into(),
         "--skip-download".into(),
     ];
-    args.extend(youtube_safe_args(url));
+    args.extend(youtube_safe_args(url, engine));
     args.extend(engine.js_runtime_args());
     if settings.uses_cookies() {
         args.extend([
@@ -408,13 +532,20 @@ pub fn info_args(url: &str, settings: &AppSettings, engine: &Engine) -> Vec<Stri
 
 // MARK: - Probe execution
 
-fn command(bin: &str) -> Command {
+pub(crate) fn command(bin: &str) -> Command {
     let mut c = Command::new(bin);
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    force_utf8(&mut c);
     // CREATE_NO_WINDOW — never flash a console window (inherent tokio method).
     #[cfg(windows)]
     c.creation_flags(0x0800_0000);
     c
+}
+
+/// Make yt-dlp (Python) write UTF-8 to its pipes. On Windows it otherwise
+/// uses the ANSI code page, which mangles non-English titles and file paths.
+pub(crate) fn force_utf8(c: &mut Command) {
+    c.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
 }
 
 /// Run `yt-dlp --dump-json` and parse metadata + the full format table.
@@ -431,7 +562,7 @@ pub async fn probe(url: &str, settings: &AppSettings, engine: &Engine) -> Result
         "--no-warnings".into(),
         "--skip-download".into(),
     ];
-    args.extend(youtube_safe_args(url));
+    args.extend(youtube_safe_args(url, engine));
     args.extend(engine.js_runtime_args());
     if settings.browser_for_cookies != "none" {
         args.extend([
@@ -516,4 +647,34 @@ pub async fn list_extractors(engine: &Engine) -> Vec<String> {
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty() && !l.starts_with('['))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_ytdlp_versions() {
+        assert!(version_newer("2026.12.12", "2026.10.21"));
+        assert!(version_newer("2026.12.12.234501", "2026.12.12"));
+        assert!(!version_newer("2026.12.12", "2026.12.12"));
+        assert!(!version_newer("2025.01.01", "2026.01.01"));
+    }
+
+    #[test]
+    fn finds_checksum_for_asset() {
+        let sums = "aaaa  yt-dlp\n4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6  yt-dlp.exe\nbbbb  yt-dlp_x86.exe\n";
+        assert_eq!(
+            expected_sha256(sums, "yt-dlp.exe").as_deref(),
+            Some("4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6")
+        );
+        assert_eq!(expected_sha256(sums, "missing.exe"), None);
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn friendly_error_ignores_cookie_progress_lines() {
+        let log = "[Cookies] Extracting cookies from chrome\nERROR: [youtube] abc: Video unavailable\n";
+        assert!(friendly_error(log, false).contains("unavailable"));
+    }
 }

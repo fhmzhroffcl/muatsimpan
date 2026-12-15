@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, master]
     paths: ["windows/**", ".github/workflows/windows-build.yml"]
+  pull_request:
+    paths: ["windows/**", ".github/workflows/windows-build.yml"]
   workflow_dispatch: {}
 
 jobs:
@@ -13,7 +15,7 @@ jobs:
       run:
         working-directory: windows
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -24,14 +26,18 @@ jobs:
           workspaces: windows/src-tauri
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
           cache-dependency-path: windows/package-lock.json
 
       - name: Install JS dependencies
         run: npm ci
+
+      - name: Unit tests (engine helpers)
+        working-directory: windows/src-tauri
+        run: cargo test --lib
 
       - name: Fetch bundled binaries (yt-dlp, ffmpeg, ffprobe, deno)
         shell: pwsh
@@ -42,13 +48,13 @@ jobs:
         run: npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Upload portable exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: musim-portable-exe
           path: windows/src-tauri/target/release/musim.exe
 
       - name: Upload installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: musim-setup
           path: windows/src-tauri/target/release/bundle/nsis/*-setup.exe

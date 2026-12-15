@@ -1,0 +1,37 @@
+name: Build macOS app
+
+# Build and package the macOS app on every change to its sources, so a
+# toolchain or dependency break shows up here and not at release time. The
+# unsigned-for-updates test DMG is uploaded as a workflow artifact.
+on:
+  push:
+    branches: [main, master]
+    paths: ["Sources/**", "Package.swift", "Package.resolved", "scripts/**", ".github/workflows/macos-build.yml"]
+  pull_request:
+    paths: ["Sources/**", "Package.swift", "Package.resolved", "scripts/**", ".github/workflows/macos-build.yml"]
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    # Same runner image as the release workflow.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: swift --version
+
+      - name: Fetch bundled binaries (yt-dlp, ffmpeg, ffprobe, deno)
+        run: ./scripts/fetch-binaries.sh
+
+      - name: Build + bundle test Musim.app / Musim.dmg
+        run: ./scripts/bundle.sh
+
+      - name: Sparkle signing tool is where the release workflow expects it
+        run: test -x .build/artifacts/sparkle/Sparkle/bin/sign_update
+
+      - name: Upload test DMG
+        uses: actions/upload-artifact@v7
+        with:
+          name: musim-macos-test-dmg
+          path: build/Musim.dmg

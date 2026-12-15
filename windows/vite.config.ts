@@ -19,7 +19,7 @@ export default defineConfig({
   envPrefix: ["VITE_", "TAURI_"],
   build: {
     target: "chrome110",
-    minify: "esbuild",
+    minify: true,
     sourcemap: false,
   },
 });
