@@ -1,0 +1,27 @@
+name: Build macOS app
+
+# Compile-check the SwiftPM app on every change to the macOS sources, so a
+# toolchain or dependency break shows up here and not at release time.
+on:
+  push:
+    branches: [main, master]
+    paths: ["Sources/**", "Package.swift", "Package.resolved", "scripts/**", ".github/workflows/macos-build.yml"]
+  pull_request:
+    paths: ["Sources/**", "Package.swift", "Package.resolved", "scripts/**", ".github/workflows/macos-build.yml"]
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    # Same runner image as the release workflow.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: swift --version
+
+      - name: Build (release)
+        run: swift build -c release
+
+      - name: Sparkle signing tool is where the release workflow expects it
+        run: test -x .build/artifacts/sparkle/Sparkle/bin/sign_update

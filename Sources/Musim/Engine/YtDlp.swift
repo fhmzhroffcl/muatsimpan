@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Manages the yt-dlp (and ffmpeg) binaries. yt-dlp ships inside the app bundle
 /// so downloads work offline on first launch, but a self-updating copy is kept
@@ -6,7 +7,7 @@ import Foundation
 /// stale as sites rotate their streaming (a two-month-old build starts hitting
 /// HTTP 403 on video streams), so Musim quietly pulls the latest release in the
 /// background and self-heals a failed download by refreshing on the spot.
-final class YtDlpManager: ObservableObject {
+final class YtDlpManager: ObservableObject, @unchecked Sendable {
     static let shared = YtDlpManager()
 
     @Published var isReady = false
@@ -25,8 +26,12 @@ final class YtDlpManager: ObservableObject {
 
     /// yt-dlp release feed. The macOS build is a single self-contained binary.
     private let latestAPI = URL(string: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")!
-    private let macBinaryURL = URL(string: "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos")!
+    private let assetName = "yt-dlp_macos"
     private let lastCheckKey = "musim.ytdlp.lastUpdateCheck"
+    /// One engine download at a time: overlapping triggers (daily check plus a
+    /// self-heal from several failed downloads) await the same task.
+    private let updateLock = NSLock()
+    private var updateTask: Task<Bool, Never>?
 
     /// The writable, auto-updated copy that overrides the bundled one.
     private var managedBinary: URL { supportDir.appendingPathComponent("yt-dlp") }
@@ -75,7 +80,27 @@ final class YtDlpManager: ObservableObject {
         } else {
             Task { await install() }
         }
+        // Runs regardless of the auto-update toggle: a managed copy older than
+        // the bundled engine would otherwise shadow it forever.
+        Task.detached(priority: .background) { [self] in self.pruneStaleManagedCopy() }
         updateEngineIfNeeded()
+    }
+
+    /// Drop the auto-updated copy when the yt-dlp bundled in the app is newer
+    /// (e.g. right after an app update while engine auto-update is off).
+    private func pruneStaleManagedCopy() {
+        guard FileManager.default.isExecutableFile(atPath: managedBinary.path),
+              let res = Bundle.main.resourcePath,
+              FileManager.default.isExecutableFile(atPath: res + "/yt-dlp"),
+              let managed = Self.version(of: managedBinary.path),
+              let bundled = Self.version(of: res + "/yt-dlp"),
+              Self.isNewer(bundled, than: managed) else { return }
+        try? FileManager.default.removeItem(at: managedBinary)
+    }
+
+    /// yt-dlp versions are dotted dates ("2026.12.12"; nightlies add a part).
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        a.compare(b, options: .numeric) == .orderedDescending
     }
 
     /// First-run fallback when no binary is present anywhere.
@@ -116,8 +141,8 @@ final class YtDlpManager: ObservableObject {
             defaults.set(Date(), forKey: self.lastCheckKey)
             let current = self.currentVersion()
             await MainActor.run { self.engineVersion = current }
-            // Already on the latest tag — nothing to do (bundled or managed).
-            if current == latest { return }
+            // Already on (or past) the latest tag — nothing to do.
+            if let current, !Self.isNewer(latest, than: current) { return }
             _ = await self.downloadManagedBinary()
         }
     }
@@ -144,32 +169,74 @@ final class YtDlpManager: ObservableObject {
     /// `yt-dlp --version` of whichever binary `binaryPath` currently resolves.
     private func currentVersion() -> String? {
         guard let bin = binaryPath else { return nil }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = ["--version"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
-        do { try p.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.version(of: bin)
     }
 
-    /// Download the latest macOS yt-dlp into Application Support and make it
-    /// runnable. Serialized by `isUpdatingEngine` so overlapping triggers coalesce.
+    static func version(of bin: String) -> String? {
+        let r = runCapture(bin: bin, args: ["--version"])
+        let v = String(decoding: r.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? nil : v
+    }
+
+    /// Download the latest macOS yt-dlp into Application Support. Overlapping
+    /// calls share one in-flight download and all get its result.
     @discardableResult
     private func downloadManagedBinary() async -> Bool {
-        if await MainActor.run(body: { self.isUpdatingEngine }) { return false }
+        let task: Task<Bool, Never> = withUpdateLock {
+            if let running = updateTask { return running }
+            let t = Task { await self.performDownload() }
+            updateTask = t
+            return t
+        }
+        let ok = await task.value
+        withUpdateLock { if updateTask == task { updateTask = nil } }
+        return ok
+    }
+
+    private func withUpdateLock<T>(_ body: () -> T) -> T {
+        updateLock.lock(); defer { updateLock.unlock() }
+        return body()
+    }
+
+    /// Fetch the release's SHA2-256SUMS and the binary from the same tag,
+    /// verify the checksum, then swap the binary in.
+    private func performDownload() async -> Bool {
         await MainActor.run { self.isUpdatingEngine = true }
         defer { Task { @MainActor in self.isUpdatingEngine = false } }
+        let base: String
+        if let tag = await latestTag() {
+            base = "https://github.com/yt-dlp/yt-dlp/releases/download/\(tag)"
+        } else {
+            base = "https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+        }
         do {
-            let (tmp, response) = try await URLSession.shared.download(from: macBinaryURL)
+            guard let sumsURL = URL(string: base + "/SHA2-256SUMS"),
+                  let binURL = URL(string: base + "/" + assetName) else { return false }
+            let (sumsData, sumsResp) = try await URLSession.shared.data(from: sumsURL)
+            guard (sumsResp as? HTTPURLResponse)?.statusCode == 200,
+                  let expected = Self.expectedSHA256(in: String(decoding: sumsData, as: UTF8.self), for: assetName)
+            else { return false }
+            let (tmp, response) = try await URLSession.shared.download(from: binURL)
+            defer { try? FileManager.default.removeItem(at: tmp) }
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+            let bytes = try Data(contentsOf: tmp, options: .mappedIfSafe)
+            let digest = SHA256.hash(data: bytes)
+            let actual = digest.map { String(format: "%02x", $0) }.joined()
+            guard actual == expected else {
+                MediaProber.debug("yt-dlp update rejected: checksum mismatch")
+                return false
+            }
             let dest = managedBinary
-            try? FileManager.default.removeItem(at: dest)
-            try FileManager.default.moveItem(at: tmp, to: dest)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
+            // Stage next to the destination, then swap atomically.
+            let staged = supportDir.appendingPathComponent("yt-dlp.download")
+            try? FileManager.default.removeItem(at: staged)
+            try FileManager.default.moveItem(at: tmp, to: staged)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staged.path)
+            if FileManager.default.fileExists(atPath: dest.path) {
+                _ = try FileManager.default.replaceItemAt(dest, withItemAt: staged)
+            } else {
+                try FileManager.default.moveItem(at: staged, to: dest)
+            }
             // clear quarantine so it runs without a Gatekeeper prompt
             let x = Process()
             x.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
@@ -181,9 +248,61 @@ final class YtDlpManager: ObservableObject {
             }
             return true
         } catch {
+            MediaProber.debug("yt-dlp update failed: \(error.localizedDescription)")
             return false
         }
     }
+
+    /// `<hash>  <name>` lookup in a SHA2-256SUMS file.
+    static func expectedSHA256(in sums: String, for name: String) -> String? {
+        for line in sums.split(separator: "\n") {
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count >= 2 else { continue }
+            let file = parts[1].hasPrefix("*") ? String(parts[1].dropFirst()) : String(parts[1])
+            if file == name, parts[0].count == 64 { return parts[0].lowercased() }
+        }
+        return nil
+    }
+}
+
+// MARK: - Process helper
+
+/// Run a command and capture stdout + stderr. Both pipes are drained at the
+/// same time — reading one to the end first can deadlock once the other fills
+/// its 64 KB buffer.
+func runCapture(bin: String, args: [String]) -> (out: Data, err: Data, code: Int32) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: bin)
+    p.arguments = args
+    p.environment = engineEnvironment()
+    let outPipe = Pipe(), errPipe = Pipe()
+    p.standardOutput = outPipe
+    p.standardError = errPipe
+    do { try p.run() } catch {
+        return (Data(), Data(error.localizedDescription.utf8), -1)
+    }
+    let errBox = Unchecked(NSMutableData())
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .utility).async {
+        errBox.v.append(errPipe.fileHandleForReading.readDataToEndOfFile())
+        group.leave()
+    }
+    let out = outPipe.fileHandleForReading.readDataToEndOfFile()
+    group.wait()
+    p.waitUntilExit()
+    return (out, errBox.v as Data, p.terminationStatus)
+}
+
+/// Environment for yt-dlp child processes launched from the GUI app.
+func engineEnvironment() -> [String: String] {
+    var env = ProcessInfo.processInfo.environment
+    env["HOME"] = NSHomeDirectory()
+    if env["PATH"] == nil { env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin" }
+    // Keep titles and file paths intact whatever locale the app was opened with.
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
 }
 
 // MARK: - Media probe (full metadata + formats for pre-download options)
@@ -243,7 +362,11 @@ struct ProbeError: Error { let message: String }
 
 /// Turns raw yt-dlp stderr into a short, actionable message.
 func friendlyError(from stderr: String) -> String {
-    let lower = stderr.lowercased()
+    // Match on yt-dlp's ERROR lines when there are any: the full log also holds
+    // normal progress such as "[Cookies] Extracting cookies…", which would
+    // otherwise make every failure look like a login problem.
+    let errorLines = stderr.split(separator: "\n").filter { $0.contains("ERROR") }
+    let lower = (errorLines.isEmpty ? stderr : errorLines.joined(separator: "\n")).lowercased()
     let my = AppSettings.shared.language == .malay
     if lower.contains("log in") || lower.contains("logged-in") || lower.contains("login required") ||
         lower.contains("sign in") || lower.contains("private") || lower.contains("cookies") {
@@ -265,7 +388,7 @@ func friendlyError(from stderr: String) -> String {
     }
     if lower.contains("unsupported url") || lower.contains("no video") {
         return my ? "Pautan ini bukan video yang boleh disimpan."
-                  : "Pautan ini tidak mengandungi media yang boleh disimpan."
+                  : "This link doesn’t contain media that can be saved."
     }
     if lower.contains("timed out") || lower.contains("timeout") || lower.contains("network") ||
         lower.contains("resolve host") || lower.contains("connection") {
@@ -308,24 +431,8 @@ enum MediaProber {
         let finalArgs = args
 
         let (output, errText): (String, String) = await Task.detached {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: bin)
-            p.arguments = finalArgs
-            var env = ProcessInfo.processInfo.environment
-            env["HOME"] = NSHomeDirectory()
-            if env["PATH"] == nil { env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin" }
-            p.environment = env
-            let outPipe = Pipe(), errPipe = Pipe()
-            p.standardOutput = outPipe
-            p.standardError = errPipe
-            do { try p.run() } catch {
-                return ("", error.localizedDescription)
-            }
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            return (String(data: outData, encoding: .utf8) ?? "",
-                    String(data: errData, encoding: .utf8) ?? "")
+            let r = runCapture(bin: bin, args: finalArgs)
+            return (String(decoding: r.out, as: UTF8.self), String(decoding: r.err, as: UTF8.self))
         }.value
 
         guard let data = output.data(using: .utf8),
@@ -362,17 +469,7 @@ enum MediaProber {
         if !cachedExtractors.isEmpty { return cachedExtractors }
         guard let bin = YtDlpManager.shared.binaryPath else { return [] }
         let result = await Task.detached { () -> [String] in
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: bin)
-            p.arguments = ["--list-extractors"]
-            let outPipe = Pipe(), errPipe = Pipe()
-            p.standardOutput = outPipe
-            p.standardError = errPipe
-            do { try p.run() } catch { return [] }
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            _ = errPipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            let text = String(data: data, encoding: .utf8) ?? ""
+            let text = String(decoding: runCapture(bin: bin, args: ["--list-extractors"]).out, as: UTF8.self)
             return text.split(separator: "\n").map(String.init)
                 .filter { !$0.isEmpty && !$0.hasPrefix("[") }
         }.value
@@ -383,12 +480,13 @@ enum MediaProber {
 
 // MARK: - Argument builder (port of VidBee's yt-dlp-args)
 
-/// YouTube now blocks the default `web` player client without a JS runtime,
-/// which breaks extraction. Mirroring VidBee, we drop it so extraction stays
-/// reliable out of the box.
+/// With the bundled Deno runtime, yt-dlp's own default YouTube clients are the
+/// best choice, so leave them alone. Only when no JS runtime is available drop
+/// the `web` client, which YouTube blocks without one.
 func youtubeSafeArgs(for url: String) -> [String] {
     let u = url.lowercased()
-    guard u.contains("youtube.com") || u.contains("youtu.be") else { return [] }
+    guard u.contains("youtube.com") || u.contains("youtu.be"),
+          YtDlpManager.shared.denoPath == nil else { return [] }
     return ["--extractor-args", "youtube:player_client=default,-web"]
 }
 

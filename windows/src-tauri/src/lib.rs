@@ -40,10 +40,7 @@ pub fn run() {
                 .map(|r| r.join("binaries"))
                 .unwrap_or_else(|_| support_dir.clone());
 
-            let engine = Engine {
-                support_dir: support_dir.clone(),
-                binaries_dir,
-            };
+            let engine = Engine::new(support_dir.clone(), binaries_dir);
 
             let settings_path = support_dir.join("settings.json");
             let settings: AppSettings = std::fs::read(&settings_path)
@@ -57,11 +54,16 @@ pub fn run() {
             // Keep the yt-dlp engine fresh in the background so it never goes
             // stale (a stale build starts returning HTTP 403 on video streams).
             // Respects the user's auto-update toggle; self-heal on a failed
-            // download stays available regardless.
-            if settings.auto_update_engine {
+            // download stays available regardless. A managed copy older than
+            // the bundled engine is always dropped so it can't shadow it.
+            {
                 let engine = engine.clone();
+                let auto_update = settings.auto_update_engine;
                 tauri::async_runtime::spawn(async move {
-                    engine.update_ytdlp_if_needed(false).await;
+                    engine.prune_stale_managed().await;
+                    if auto_update {
+                        engine.update_ytdlp_if_needed(false).await;
+                    }
                 });
             }
 

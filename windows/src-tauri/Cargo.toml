@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "Musim — Muat + Simpan. Native video/audio downloader."
 authors = ["Musim"]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.80"
 
 [lib]
 name = "musim_lib"
@@ -27,8 +27,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io
 tokio-util = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 url = "2"
+sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
-dirs = "5"
+dirs = "6"
 walkdir = "2"
 trash = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

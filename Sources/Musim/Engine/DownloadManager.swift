@@ -12,6 +12,9 @@ final class DownloadManager: ObservableObject {
     private var processes: [String: Process] = [:]
     /// Items already retried once after an automatic engine refresh — stops loops.
     private var autoHealed: Set<String> = []
+    /// Items parked while the engine refreshes after a stale-engine failure —
+    /// the scheduler must not restart them on the old binary in the meantime.
+    private var awaitingEngine: Set<String> = []
     private let settings = AppSettings.shared
     private let historyURL: URL
 
@@ -61,6 +64,7 @@ final class DownloadManager: ObservableObject {
     }
 
     func cancel(_ id: String) {
+        awaitingEngine.remove(id)
         processes[id]?.terminate()
         processes[id] = nil
         update(id) { $0.status = .cancelled }
@@ -78,6 +82,7 @@ final class DownloadManager: ObservableObject {
     }
 
     func remove(_ id: String) {
+        awaitingEngine.remove(id)
         processes[id]?.terminate()
         items.removeAll { $0.id == id }
         save()
@@ -114,16 +119,7 @@ final class DownloadManager: ObservableObject {
     }
 
     nonisolated private static func run(bin: String, args: [String]) -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: bin)
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
-        try? p.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(data: data, encoding: .utf8) ?? ""
+        String(decoding: runCapture(bin: bin, args: args).out, as: UTF8.self)
     }
 
     // MARK: Scheduler
@@ -132,7 +128,7 @@ final class DownloadManager: ObservableObject {
         let running = items.filter { $0.status == .downloading || $0.status == .processing }.count
         var slots = settings.maxConcurrentDownloads - running
         guard slots > 0 else { save(); return }
-        for item in items.reversed() where item.status == .pending {
+        for item in items.reversed() where item.status == .pending && !awaitingEngine.contains(item.id) {
             guard slots > 0 else { break }
             start(item)
             slots -= 1
@@ -158,44 +154,69 @@ final class DownloadManager: ObservableObject {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
         p.arguments = args
-        var env = ProcessInfo.processInfo.environment
-        env["HOME"] = NSHomeDirectory()
-        if env["PATH"] == nil { env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin" }
-        p.environment = env
+        p.environment = engineEnvironment()
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
         let id = item.id
 
+        // Output arrives in arbitrary chunks: buffer bytes and only hand over
+        // whole lines, so a progress line or the saved-file path is never cut
+        // in half and a UTF-8 character split across chunks isn't dropped.
+        // Delivered via the main queue (FIFO) so lines stay in order, and the
+        // download is only finished once both pipes hit EOF *and* the process
+        // exited — otherwise the last lines (the saved path, the ERROR) could
+        // arrive after the item was already marked done or failed.
+        let group = DispatchGroup()
+        group.enter(); group.enter(); group.enter()
+        let outLines = LineBuffer(), errLines = LineBuffer()
         out.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = String(data: handle.availableData, encoding: .utf8) ?? ""
-            guard !chunk.isEmpty else { return }
-            Task { @MainActor in DownloadManager.shared.handleOutput(id: id, chunk: chunk) }
+            let data = handle.availableData
+            let lines = data.isEmpty ? outLines.finish() : outLines.feed(data)
+            if !lines.isEmpty {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { DownloadManager.shared.handleLines(id: id, lines: lines) }
+                }
+            }
+            if data.isEmpty, outLines.markClosed() { handle.readabilityHandler = nil; group.leave() }
         }
         err.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = String(data: handle.availableData, encoding: .utf8) ?? ""
-            guard !chunk.isEmpty else { return }
-            Task { @MainActor in DownloadManager.shared.update(id) { $0.log += chunk } }
+            let data = handle.availableData
+            let lines = data.isEmpty ? errLines.finish() : errLines.feed(data)
+            if !lines.isEmpty {
+                let text = lines.joined(separator: "\n") + "\n"
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { DownloadManager.shared.update(id) { $0.log += text } }
+                }
+            }
+            if data.isEmpty, errLines.markClosed() { handle.readabilityHandler = nil; group.leave() }
         }
+        let exitCode = LockedValue<Int32>(0)
         p.terminationHandler = { proc in
-            let code = proc.terminationStatus
-            Task { @MainActor in DownloadManager.shared.finished(id: id, code: code) }
+            exitCode.set(proc.terminationStatus)
+            group.leave()
         }
         processes[id] = p
         do { try p.run() } catch {
+            out.fileHandleForReading.readabilityHandler = nil
+            err.fileHandleForReading.readabilityHandler = nil
             update(id) { $0.status = .error; $0.errorMessage = error.localizedDescription }
             processes[id] = nil
+            return
+        }
+        group.notify(queue: .main) {
+            MainActor.assumeIsolated { DownloadManager.shared.finished(id: id, code: exitCode.get()) }
         }
     }
 
-    private func handleOutput(id: String, chunk: String) {
-        for line in chunk.split(separator: "\n") {
+    private func handleLines(id: String, lines: [String]) {
+        for line in lines {
             if line.hasPrefix("MUSIM|") {
                 let parts = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
                 if parts.count >= 6 {
                     let percent = Double(parts[1].replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespaces)) ?? 0
                     update(id) {
-                        $0.status = .downloading
+                        if $0.status == .processing { $0.status = .downloading }
                         $0.progress.percent = percent
                         $0.progress.speed = parts[2].trimmingCharacters(in: .whitespaces)
                         $0.progress.eta = parts[3].trimmingCharacters(in: .whitespaces)
@@ -207,7 +228,11 @@ final class DownloadManager: ObservableObject {
                 let path = String(line.dropFirst("MUSIMFILE|".count))
                 update(id) { $0.savedFilePath = path }
             } else if line.contains("[Merger]") || line.contains("[ExtractAudio]") || line.contains("[EmbedThumbnail]") {
-                update(id) { $0.status = .processing; $0.log += line + "\n" }
+                update(id) {
+                    // A late line from a cancelled run must not revive it.
+                    if $0.status == .downloading { $0.status = .processing }
+                    $0.log += line + "\n"
+                }
             } else {
                 update(id) { $0.log += line + "\n" }
             }
@@ -215,8 +240,6 @@ final class DownloadManager: ObservableObject {
     }
 
     private func finished(id: String, code: Int32) {
-        processes[id]?.standardOutput.flatMap { ($0 as? Pipe)?.fileHandleForReading.readabilityHandler = nil }
-        processes[id]?.standardError.flatMap { ($0 as? Pipe)?.fileHandleForReading.readabilityHandler = nil }
         processes[id] = nil
         guard let item = items.first(where: { $0.id == id }) else { return }
         MediaProber.debug("DL finished code=\(code) status=\(item.status.rawValue) logtail=\(String(item.log.suffix(500)))")
@@ -253,6 +276,7 @@ final class DownloadManager: ObservableObject {
                 || logLower.contains("requested format is not available")
             if looksStale && !autoHealed.contains(id) {
                 autoHealed.insert(id)
+                awaitingEngine.insert(id)
                 update(id) {
                     $0.status = .pending
                     $0.errorMessage = nil
@@ -261,10 +285,13 @@ final class DownloadManager: ObservableObject {
                         ? "\n[Musim] Mengemas kini enjin yt-dlp, mencuba semula…\n"
                         : "\n[Musim] Updating yt-dlp engine, retrying…\n"
                 }
-                Task { [weak self] in
+                Task {
                     await YtDlpManager.shared.refreshEngineNow()
-                    await MainActor.run { self?.pump() }
+                    self.awaitingEngine.remove(id)
+                    self.pump()
                 }
+                // Let other queued downloads use the free slot meanwhile.
+                pump()
                 return
             }
             update(id) {
@@ -330,4 +357,55 @@ final class DownloadManager: ObservableObject {
               let decoded = try? JSONDecoder().decode([DownloadItem].self, from: data) else { return }
         items = decoded
     }
+}
+
+/// Splits a byte stream into UTF-8 lines. Fed from one pipe's readability
+/// handler (a serial background queue); the lock keeps it safe regardless.
+final class LineBuffer: @unchecked Sendable {
+    private var buffer = Data()
+    private var closed = false
+    private let lock = NSLock()
+
+    func feed(_ data: Data) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        buffer.append(data)
+        var lines: [String] = []
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            lines.append(Self.decode(buffer[buffer.startIndex..<nl]))
+            buffer.removeSubrange(buffer.startIndex...nl)
+        }
+        return lines
+    }
+
+    /// Whatever is left after EOF (a last line without a newline).
+    func finish() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        guard !buffer.isEmpty else { return [] }
+        let rest = Self.decode(buffer[...])
+        buffer.removeAll()
+        return [rest]
+    }
+
+    /// True the first time only — EOF can be reported more than once.
+    func markClosed() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if closed { return false }
+        closed = true
+        return true
+    }
+
+    private static func decode(_ bytes: Data) -> String {
+        var s = String(decoding: bytes, as: UTF8.self)
+        if s.hasSuffix("\r") { s.removeLast() }
+        return s
+    }
+}
+
+/// A value shared between threads behind a lock.
+final class LockedValue<T>: @unchecked Sendable {
+    private var value: T
+    private let lock = NSLock()
+    init(_ value: T) { self.value = value }
+    func set(_ v: T) { lock.lock(); value = v; lock.unlock() }
+    func get() -> T { lock.lock(); defer { lock.unlock() }; return value }
 }

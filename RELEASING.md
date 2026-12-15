@@ -14,6 +14,10 @@ keeps failing / leaves a `.part` file" bug). Both apps now:
   the background.
 - **Self-heal**: if a download fails with a stale-engine signature (403,
   "requested format is not available", etc.), refresh yt-dlp and retry once.
+- **Verify**: every engine download is checked against the SHA-256 in the
+  yt-dlp release's `SHA2-256SUMS` before it replaces the current one.
+- **Never shadow a newer bundled engine**: if the copy in Application Support /
+  `%APPDATA%\Musim` is older than the one shipped in the app, it is removed.
 
 This needs no release and no user action — it just works.
 
@@ -62,6 +66,11 @@ gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --repo fhmzhroffcl/muatsimpan -
 
 > Back up `~/musim-signing-keys/` somewhere safe. If a private key is lost, users
 > on the old key can no longer auto-update and must reinstall manually.
+
+## CI checks
+
+`macos-build.yml` and `windows-build.yml` build both apps on every pull request
+that touches their code (macOS on the same `macos-26` runner as releases).
 
 ## Building locally
 

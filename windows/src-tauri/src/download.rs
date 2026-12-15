@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::collections::HashSet;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -19,7 +20,10 @@ pub struct DownloadManager {
     items: Mutex<Vec<DownloadItem>>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
     /// Items already retried once after an automatic engine refresh — stops loops.
-    auto_healed: Mutex<std::collections::HashSet<String>>,
+    auto_healed: Mutex<HashSet<String>>,
+    /// Items parked while the engine refreshes after a stale-engine failure —
+    /// the scheduler must not restart them on the old binary in the meantime.
+    awaiting_engine: Mutex<HashSet<String>>,
     history_path: PathBuf,
     support_dir: PathBuf,
 }
@@ -40,7 +44,8 @@ impl DownloadManager {
         DownloadManager {
             items: Mutex::new(items),
             cancels: Mutex::new(HashMap::new()),
-            auto_healed: Mutex::new(std::collections::HashSet::new()),
+            auto_healed: Mutex::new(HashSet::new()),
+            awaiting_engine: Mutex::new(HashSet::new()),
             history_path,
             support_dir,
         }
@@ -123,6 +128,7 @@ impl DownloadManager {
         if let Some(token) = self.cancels.lock().unwrap().remove(id) {
             token.cancel();
         }
+        self.awaiting_engine.lock().unwrap().remove(id);
         self.update(id, |i| i.status = DownloadStatus::Cancelled);
         self.emit(app);
         self.pump(app);
@@ -177,6 +183,7 @@ impl DownloadManager {
         tauri::async_runtime::spawn(async move {
             let mut cmd = Command::new(&bin);
             cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::null());
+            crate::ytdlp::force_utf8(&mut cmd);
             no_window(&mut cmd);
             let Ok(output) = cmd.output().await else { return };
             let out = String::from_utf8_lossy(&output.stdout);
@@ -220,11 +227,12 @@ impl DownloadManager {
             return;
         }
         // Oldest-first among pending (mirrors items.reversed() over newest-first list).
+        let parked = self.awaiting_engine.lock().unwrap().clone();
         let pending: Vec<String> = self
             .snapshot()
             .into_iter()
             .rev()
-            .filter(|i| i.status == DownloadStatus::Pending)
+            .filter(|i| i.status == DownloadStatus::Pending && !parked.contains(&i.id))
             .map(|i| i.id)
             .collect();
         for id in pending {
@@ -304,6 +312,7 @@ async fn run_download(
     cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::ytdlp::force_utf8(&mut cmd);
     no_window(&mut cmd);
 
     let mut child = match cmd.spawn() {
@@ -323,26 +332,25 @@ async fn run_download(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    // Drain stderr into the item log in the background.
-    if let Some(stderr) = stderr {
+    // Drain stderr into the item log in the background. Joined before the
+    // download is finished so the final ERROR line is in the log when the
+    // failure is classified (stale engine vs. login vs. removed…).
+    let stderr_task = stderr.map(|stderr| {
         let dl2 = dl.clone();
         let app2 = app.clone();
         let id2 = id.clone();
         tauri::async_runtime::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            for_each_line(stderr, |line| {
                 dl2.update(&id2, |i| i.log.push_str(&format!("{line}\n")));
                 dl2.emit(&app2);
-            }
-        });
-    }
+            })
+            .await;
+        })
+    });
 
     let read_stdout = async {
         if let Some(stdout) = stdout {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                handle_line(&dl, &app, id.as_str(), &line);
-            }
+            for_each_line(stdout, |line| handle_line(&dl, &app, id.as_str(), &line)).await;
         }
     };
 
@@ -355,9 +363,15 @@ async fn run_download(
             cancelled = dl.snapshot().iter().any(|i| i.id == id && i.status == DownloadStatus::Cancelled);
         }
         _ = token.cancelled() => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            kill_tree(&mut child).await;
             cancelled = true;
+        }
+    }
+    if let Some(task) = stderr_task {
+        if cancelled {
+            task.abort();
+        } else {
+            let _ = task.await;
         }
     }
 
@@ -370,6 +384,44 @@ async fn run_download(
     }
 
     finish(&dl, &app, &id, &settings, &support_dir, success);
+}
+
+/// Read a child pipe line by line. Bytes, not `lines()`: one invalid UTF-8
+/// byte would end `lines()` early, leaving the pipe undrained so yt-dlp blocks
+/// on a full pipe and the download hangs forever.
+async fn for_each_line<R: AsyncRead + Unpin>(reader: R, mut f: impl FnMut(String)) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf);
+                f(line.trim_end_matches(['\r', '\n']).to_string());
+            }
+        }
+    }
+}
+
+/// Stop a download and everything it spawned. yt-dlp.exe is a PyInstaller
+/// launcher: killing only it leaves the real Python process (and its ffmpeg)
+/// running in the background, still writing the file.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let pid = pid.to_string();
+        let mut k = Command::new("taskkill");
+        k.arg("/PID")
+            .arg(&pid)
+            .args(["/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        no_window(&mut k);
+        let _ = k.status().await;
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 }
 
 fn handle_line(dl: &DownloadManager, app: &AppHandle, id: &str, line: &str) {
@@ -461,6 +513,7 @@ fn finish(
         let already = dl.auto_healed.lock().unwrap().contains(id);
         if looks_stale && !already {
             dl.auto_healed.lock().unwrap().insert(id.to_string());
+            dl.awaiting_engine.lock().unwrap().insert(id.to_string());
             let malay = matches!(settings.language, crate::settings::AppLanguage::Malay);
             dl.update(id, |i| {
                 i.status = DownloadStatus::Pending;
@@ -474,12 +527,17 @@ fn finish(
             });
             let engine = app.state::<AppState>().engine.clone();
             let app2 = app.clone();
+            let id2 = id.to_string();
             tauri::async_runtime::spawn(async move {
                 engine.refresh_ytdlp().await;
                 let dl = app2.state::<AppState>().downloads.clone();
+                dl.awaiting_engine.lock().unwrap().remove(&id2);
                 dl.emit(&app2);
                 dl.pump(&app2);
             });
+            // Let other queued downloads use the free slot meanwhile.
+            dl.emit(app);
+            dl.pump(app);
             return;
         }
         // Turn the raw yt-dlp log into a short, human message instead of a tail.
