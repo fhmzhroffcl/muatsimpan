@@ -1,7 +1,8 @@
 name: Build macOS app
 
-# Compile-check the SwiftPM app on every change to the macOS sources, so a
-# toolchain or dependency break shows up here and not at release time.
+# Build and package the macOS app on every change to its sources, so a
+# toolchain or dependency break shows up here and not at release time. The
+# unsigned-for-updates test DMG is uploaded as a workflow artifact.
 on:
   push:
     branches: [main, master]
@@ -20,8 +21,17 @@ jobs:
       - name: Toolchain
         run: swift --version
 
-      - name: Build (release)
-        run: swift build -c release
+      - name: Fetch bundled binaries (yt-dlp, ffmpeg, ffprobe, deno)
+        run: ./scripts/fetch-binaries.sh
+
+      - name: Build + bundle test Musim.app / Musim.dmg
+        run: ./scripts/bundle.sh
 
       - name: Sparkle signing tool is where the release workflow expects it
         run: test -x .build/artifacts/sparkle/Sparkle/bin/sign_update
+
+      - name: Upload test DMG
+        uses: actions/upload-artifact@v7
+        with:
+          name: musim-macos-test-dmg
+          path: build/Musim.dmg
